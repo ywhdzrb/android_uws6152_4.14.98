@@ -1771,7 +1771,9 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 * sudden power failure tests. Let's extend the timeout to a minimum of
 	 * DEFAULT_CACHE_EN_TIMEOUT_MS and do it for all cards.
 	 */
-	if (card->ext_csd.cache_size > 0) {
+	/* W527: 4.14 sdhcr11 上 eMMC cache flush (CMD6) 超时 -110，
+	 * 与 5.10 移植时同样的处理：暂不启用 eMMC cache。 */
+	if (0 && card->ext_csd.cache_size > 0) {
 		unsigned int timeout_ms = MIN_CACHE_EN_TIMEOUT_MS;
 
 		timeout_ms = max(card->ext_csd.generic_cmd6_time, timeout_ms);
