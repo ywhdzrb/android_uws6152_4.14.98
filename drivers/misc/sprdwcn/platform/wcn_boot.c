@@ -37,6 +37,7 @@
 #include "wcn_op.h"
 #include "wcn_parn_parser.h"
 #include "pcie_boot.h"
+#include "loopcheck.h"
 #include "rdc_debug.h"
 #include "wcn_boot.h"
 #include "wcn_dump.h"
@@ -2813,8 +2814,10 @@ static void marlin_shutdown(struct platform_device *pdev)
 
 static int marlin_suspend(struct device *dev)
 {
-
 	pr_info("[%s]enter\n", __func__);
+	/* CP2 sleeps during suspend: loopcheck ACK would time out and
+	 * falsely trigger assert/reset (kills sprdwl via force_exit). */
+	stop_loopcheck();
 
 	return 0;
 }
@@ -2839,6 +2842,10 @@ EXPORT_SYMBOL_GPL(marlin_reset_unregister_notify);
 
 static int marlin_resume(struct device *dev)
 {
+	pr_info("[%s]enter\n", __func__);
+	if (marlin_get_power())
+		start_loopcheck();
+
 	return 0;
 }
 

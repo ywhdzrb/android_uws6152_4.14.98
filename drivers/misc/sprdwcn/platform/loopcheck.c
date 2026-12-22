@@ -23,6 +23,9 @@ struct wcn_loopcheck {
 };
 
 static struct wcn_loopcheck loopcheck;
+/* allow transient loopcheck ACK loss (e.g. around suspend) before assert/reset */
+#define LOOPCHECK_MAX_FAIL 3
+static unsigned int loopcheck_fail;
 
 static int loopcheck_send(char *buf, unsigned int len)
 {
@@ -78,14 +81,23 @@ static void loopcheck_work_queue(struct work_struct *work)
 	if (!test_bit(WCN_LOOPCHECK_OPEN, &loopcheck.status))
 		return;
 	if (!timeleft) {
+		if (loopcheck_fail < LOOPCHECK_MAX_FAIL) {
+			loopcheck_fail++;
+			WCN_ERR("didn't get loopcheck ack, retry %u/%u\n",
+				loopcheck_fail, LOOPCHECK_MAX_FAIL);
+			queue_delayed_work(loopcheck.workqueue, &loopcheck.work, HZ);
+			return;
+		}
 		set_bit(WCN_LOOPCHECK_FAIL, &loopcheck.status);
 		WCN_ERR("didn't get loopcheck ack\n");
 		mdbg_assert_interface("WCN loopcheck erro!");
 		clear_bit(WCN_LOOPCHECK_FAIL, &loopcheck.status);
+		loopcheck_fail = 0;
 
 		return;
 	}
 
+	loopcheck_fail = 0;
 	ret = queue_delayed_work(loopcheck.workqueue, &loopcheck.work,
 				 LOOPCHECK_TIMER_INTERVAL * HZ);
 }
