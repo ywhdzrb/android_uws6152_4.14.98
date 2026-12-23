@@ -35,6 +35,7 @@
 #include <linux/device.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/string.h>
 
 #define HX3918_REG_CHIP_ID     0x00
 #define HX3918_REG_RESET       0x01
@@ -66,20 +67,36 @@ struct hx3918_data {
     int spo2;
     int sbp, dbp;
     int mode;
-    int hr_hist[5];   /* 最近 5 次估计值，取中值输出 */
-    int hr_hist_n;
-
-    /* PPG 样本环形缓冲：滑动窗口做峰值检测 */
-    s16 ppg_buf[512];
-    int ppg_head;
-    int ppg_count;
-    unsigned long last_peak_jiffies;
-    int last_interval_ms;
+    /* 原厂 tyhx_hrs_alg 频域核心（逆向）：
+     * 110-bin 滑动 DFT（200 样本窗，25Hz），10-bit 相位累加器，
+     * 步进 (i+28) → 25*60/1024 = 1.4648 bpm/bin，覆盖 40..200 bpm；
+     * 心率取频谱主峰，不做时域波峰计数（重搏波不会再翻倍） */
+    u16 dft_phase[110];
+    u16 dft_phase2[110]; /* 减法相位（原厂 ST[0x12a]，比加法相位晚 200 样本起算） */
+    s32 dft_re[110];
+    s32 dft_im[110];
+    s32 dft_ring[200];
+    int dft_ring_pos;
+    int dft_ring_cnt;
+    s32 dft_prev;        /* 上一 bin 能量（局部极大判定） */
+    s32 dft_prev2;       /* 上上 bin 能量 */
+    s32 dft_maxv;
+    s32 pk_energy[6];    /* 前 6 谱峰能量，升序：[5] 最强 */
+    u16 pk_bpm[6];       /* 对应心率 = (bin+27)*750>>9 */
+    u8  pk_bin[6];
+    u8  pk_qual[6];      /* 峰值稳定计数（原厂 bufA6） */
+    u8  prev_pos[6];     /* 上一样本各槽 bpm 低字节（原厂 ST[0xf2d]） */
+    u8  prev_qual[6];    /* 上一样本稳定计数（原厂 ST[0xf33]） */
+    int hr_s1;           /* 原厂 ST[1]：本样本心率估计 */
+    int hr_s2;           /* 原厂 ST[2]：上一样本值 */
+    int hr_smooth8;      /* 原厂 ST[0x4]：平滑状态（心率×8） */
+    int hr_out;          /* 原厂 ST[0]：平滑输出 */
+    int ac_d1, ac_d2;    /* ac[n-1], ac[n-2]（原厂 ST[0xc]/[0x10]） */
+    int y1_d1, y1_d2;    /* y1[n-1], y1[n-2]（原厂 ST[0x20]/[0x24]） */
 
     /* 原厂算法状态（tyhx_hrs_alg 逆向）：
      * 预热 400 样本（25Hz 约 16 秒）后才判定心率有效性 */
-    unsigned int sample_count;
-    int hr_state;   /* 0 未开始，1 结果有效，2 结果无效 */
+    unsigned int sample_count;   /* 原厂 ST[0x8] */
 
     /* 两级 IIR 带通（原厂 tyhx_hrs_alg 系数）：
      *   y1 = ac - ((-109*y1_1 + 51*y1_2) >> 6)
@@ -302,25 +319,266 @@ static int hx3918_fifo_read(struct hx3918_data *data, int *samples, int max)
     return ns;
 }
 
-/* PPG 峰值检测心率估计：
- * - 样本进环形缓冲（512 点，25Hz 约 20 秒）
- * - 滑动窗口内去直流后找局部峰（相邻差分由负转正）
- * - 峰值间隔 300ms~2000ms 视为有效心跳，取最近 4 个间隔中值
- * 原厂 tyhx 算法库（27KB 单函数）未逐指令移植，这里是行为级替代。
+/* 原厂 tyhx_hrs_alg 心率算法（频域，逆向自原厂 vmlinux 0xffffff80085f6790）
+ *
+ * 原厂不是时域数波峰，而是对 IIR 带通输出做滑动 DFT：
+ *   1) 110 个 bin（i=0..109），i 的 10-bit 相位累加器每样本步进 (i+28)：
+ *        频率 = (i+28)*25/1024 Hz，换算 bpm = (i+28)*25*60/1024
+ *        = (i+28)*1.4648，覆盖约 40..200 bpm
+ *   2) 正弦表为 256 项四分之一波表（0..255，原厂 rodata 0xffffff8008a1e418），
+ *      相位按象限折叠出 sin/cos
+ *   3) 200 样本窗（环形缓冲，25Hz≈8s）：每样本 acc += (y2>>3)*sin/cos，
+ *      同时减去窗口最旧样本的贡献
+ *   4) 每样本算 E[i] = (Re>>18)^2 + (Im>>18)^2，局部极大插入
+ *      能量最大的 6 个谱峰（升序，[5] 最强），bpm = (bin+27)*750>>9
+ *   5) 心率取最强谱峰（原厂 ST[1]）：
+ *        count<=640 或 60<=hr<100：直接取（无峰则 80）
+ *        否则要求 E>4000 且稳定计数>5 且 E[5] > 2*E[4]
+ *        次强峰若是 2 倍频（|hr5-2*hr4|<=3）且 hr4<=54 则取 hr4（防谐波锁定）
+ *   6) 输出 3:1 指数平滑：s8=(3*s8 + hr*8)>>2，out = s8>>3
+ * 频域取主频不会被重搏波重复计数，修复时域峰值法的 2 倍读数偏差。
  */
-#define HX3918_WIN 512
-#define HX3918_WARMUP_SAMPLES 400  /* 原厂状态机：count >= 400 才判定 */
+#define HX3918_DFT_BINS   110
+#define HX3918_DFT_WIN    200
+#define HX3918_DFT_PEAKS  6
+#define HX3918_WARMUP_SAMPLES 225  /* 原厂 alg_ram[0xc74]=2 在 count==0xe1 置位 */
 
-/* 两级级联 IIR 带通，系数取自原厂 tyhx_hrs_alg（0x85f70d8 与 0x85f71d0 段） */
+static const u8 hx3918_sin_tbl[256] = {
+	0x00, 0x01, 0x03, 0x04, 0x06, 0x07, 0x09, 0x0a, 0x0c, 0x0e, 0x0f, 0x11, 0x12, 0x14, 0x15, 0x17,
+	0x19, 0x1a, 0x1c, 0x1d, 0x1f, 0x20, 0x22, 0x24, 0x25, 0x27, 0x28, 0x2a, 0x2b, 0x2d, 0x2e, 0x30,
+	0x31, 0x33, 0x35, 0x36, 0x38, 0x39, 0x3b, 0x3c, 0x3e, 0x3f, 0x41, 0x42, 0x44, 0x45, 0x47, 0x48,
+	0x4a, 0x4b, 0x4d, 0x4e, 0x50, 0x51, 0x53, 0x54, 0x56, 0x57, 0x59, 0x5a, 0x5c, 0x5d, 0x5f, 0x60,
+	0x61, 0x63, 0x64, 0x66, 0x67, 0x69, 0x6a, 0x6c, 0x6d, 0x6e, 0x70, 0x71, 0x73, 0x74, 0x75, 0x77,
+	0x78, 0x7a, 0x7b, 0x7c, 0x7e, 0x7f, 0x80, 0x82, 0x83, 0x84, 0x86, 0x87, 0x88, 0x8a, 0x8b, 0x8c,
+	0x8e, 0x8f, 0x90, 0x92, 0x93, 0x94, 0x95, 0x97, 0x98, 0x99, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa1,
+	0xa2, 0xa3, 0xa4, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3,
+	0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4,
+	0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xd3,
+	0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xdd, 0xde, 0xdf, 0xe0, 0xe1,
+	0xe1, 0xe2, 0xe3, 0xe3, 0xe4, 0xe5, 0xe6, 0xe6, 0xe7, 0xe8, 0xe8, 0xe9, 0xea, 0xea, 0xeb, 0xeb,
+	0xec, 0xed, 0xed, 0xee, 0xee, 0xef, 0xef, 0xf0, 0xf1, 0xf1, 0xf2, 0xf2, 0xf3, 0xf3, 0xf4, 0xf4,
+	0xf4, 0xf5, 0xf5, 0xf6, 0xf6, 0xf7, 0xf7, 0xf7, 0xf8, 0xf8, 0xf9, 0xf9, 0xf9, 0xfa, 0xfa, 0xfa,
+	0xfb, 0xfb, 0xfb, 0xfb, 0xfc, 0xfc, 0xfc, 0xfc, 0xfd, 0xfd, 0xfd, 0xfd, 0xfe, 0xfe, 0xfe, 0xfe,
+	0xfe, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+};
+
+static void hx3918_dft_reset(struct hx3918_data *data)
+{
+	memset(data->dft_phase, 0, sizeof(data->dft_phase));
+	memset(data->dft_phase2, 0, sizeof(data->dft_phase2));
+	data->ac_d1 = data->ac_d2 = 0;
+	data->y1_d1 = data->y1_d2 = 0;
+	memset(data->dft_re, 0, sizeof(data->dft_re));
+	memset(data->dft_im, 0, sizeof(data->dft_im));
+	memset(data->dft_ring, 0, sizeof(data->dft_ring));
+	memset(data->pk_energy, 0, sizeof(data->pk_energy));
+	memset(data->pk_bpm, 0, sizeof(data->pk_bpm));
+	memset(data->pk_bin, 0, sizeof(data->pk_bin));
+	memset(data->pk_qual, 0, sizeof(data->pk_qual));
+	memset(data->prev_pos, 0, sizeof(data->prev_pos));
+	memset(data->prev_qual, 0, sizeof(data->prev_qual));
+	data->dft_ring_pos = 0;
+	data->dft_ring_cnt = 0;
+	data->dft_prev = 0;
+	data->dft_prev2 = 0;
+	data->dft_maxv = 0;
+	data->hr_s1 = 0;
+	data->hr_s2 = 0;
+	data->hr_smooth8 = 0;
+	data->hr_out = 0;
+}
+
+/* 每样本：滑动 DFT + 谱峰维护 + 原厂心率选择 + 平滑 */
+static void hx3918_dft_push(struct hx3918_data *data, int y2)
+{
+	s32 outv, d;
+	s32 prev2 = data->dft_prev2, prev = data->dft_prev;
+	int i, k;
+	int w6, w4, a6, a4, q5, hr;
+
+	outv = (data->dft_ring_cnt >= HX3918_DFT_WIN) ?
+	       data->dft_ring[data->dft_ring_pos] : 0;
+	d = y2 >> 3;
+	/* 原厂循环 A（count>25）：新样本乘 e^{jθ} 累加，相位步进 (i+28) */
+	if (data->sample_count > 25) {
+		for (i = 0; i < HX3918_DFT_BINS; i++) {
+			u32 ph = (u32)data->dft_phase[i] + i + 28;
+			int idx, q, s, c;
+
+			ph &= 0xffff;
+			if (ph > 0x3ff)
+				ph -= 0x400;
+			data->dft_phase[i] = (u16)ph;
+			idx = ph & 0xff;
+			q = ph >> 8;
+			s = hx3918_sin_tbl[idx];
+			c = hx3918_sin_tbl[255 - idx];
+			if (q == 1) {
+				int t = s;
+				s = c;
+				c = -t;
+			} else if (q == 2) {
+				s = -s;
+				c = -c;
+			} else if (q == 3) {
+				int t = s;
+				s = -c;
+				c = t;
+			}
+			data->dft_re[i] += d * c;
+			data->dft_im[i] += d * s;
+		}
+	}
+	/* 原厂循环 B（count>225）：减去窗口最旧样本；相位用独立累加器（滞后 200 样本起算，
+	 * 等价于用旧样本自己的相位，而不是当前相位） */
+	if (data->sample_count > 225 && data->dft_ring_cnt >= HX3918_DFT_WIN) {
+		s32 oldv = outv >> 3;
+
+		for (i = 0; i < HX3918_DFT_BINS; i++) {
+			u32 ph = (u32)data->dft_phase2[i] + i + 28;
+			int idx, q, s, c;
+
+			ph &= 0xffff;
+			if (ph > 0x3ff)
+				ph -= 0x400;
+			data->dft_phase2[i] = (u16)ph;
+			idx = ph & 0xff;
+			q = ph >> 8;
+			s = hx3918_sin_tbl[idx];
+			c = hx3918_sin_tbl[255 - idx];
+			if (q == 1) {
+				int t = s;
+				s = c;
+				c = -t;
+			} else if (q == 2) {
+				s = -s;
+				c = -c;
+			} else if (q == 3) {
+				int t = s;
+				s = -c;
+				c = t;
+			}
+			data->dft_re[i] -= oldv * c;
+			data->dft_im[i] -= oldv * s;
+		}
+	}
+	data->dft_ring[data->dft_ring_pos] = y2;
+	data->dft_ring_pos++;
+	if (data->dft_ring_pos >= HX3918_DFT_WIN)
+		data->dft_ring_pos = 0;
+	if (data->dft_ring_cnt < HX3918_DFT_WIN)
+		data->dft_ring_cnt++;
+
+	/* 能量谱 + 前 6 谱峰（升序，[5] 最强） */
+	for (i = 0; i < HX3918_DFT_BINS; i++) {
+		s32 er = data->dft_re[i] >> 18;
+		s32 ei = data->dft_im[i] >> 18;
+		s32 val = er * er + ei * ei;
+		int pos = ((i + 27) * 750) >> 9;
+
+		if (val < prev && prev >= prev2 && pos > 40 &&
+		    prev > data->pk_energy[HX3918_DFT_PEAKS - 1]) {
+			int j = HX3918_DFT_PEAKS - 1;
+
+			while (j > 0 && data->pk_energy[j - 1] > prev)
+				j--;
+			for (k = HX3918_DFT_PEAKS - 1; k > j; k--) {
+				data->pk_energy[k] = data->pk_energy[k - 1];
+				data->pk_bpm[k] = data->pk_bpm[k - 1];
+				data->pk_bin[k] = data->pk_bin[k - 1];
+			}
+			data->pk_energy[j] = prev;
+			data->pk_bpm[j] = (u16)pos;
+			data->pk_bin[j] = (u8)i;
+		}
+		prev2 = prev;
+		prev = val;
+		if (val > data->dft_maxv)
+			data->dft_maxv = val;
+	}
+	data->dft_prev2 = prev2;
+	data->dft_prev = prev;
+
+	/* 谱峰稳定计数（原厂 bufA6 老化）：上一样本 ±5bpm 内的峰继承计数+1，上限 30 */
+	{
+		u8 nq[HX3918_DFT_PEAKS];
+
+		for (i = 0; i < HX3918_DFT_PEAKS; i++) {
+			nq[i] = 0;
+			if (data->pk_bin[i] == 0)
+				continue;	/* bin 0 视为空槽（原厂 arr60[i]==0） */
+			nq[i] = 1;
+			for (k = 0; k < HX3918_DFT_PEAKS; k++) {
+				int dp = (int)data->pk_bpm[i] - (int)data->prev_pos[k];
+
+				if (dp >= -5 && dp <= 5) {
+					int qq = data->prev_qual[k] + 1;
+
+					nq[i] = (qq > 30) ? 30 : qq;
+					break;
+				}
+			}
+		}
+		for (i = 0; i < HX3918_DFT_PEAKS; i++) {
+			data->pk_qual[i] = nq[i];
+			data->prev_pos[i] = (u8)data->pk_bpm[i];
+			data->prev_qual[i] = nq[i];
+		}
+	}
+
+	/* 原厂 mode 0 路径的心率选择 */
+	w6 = data->pk_bpm[5];
+	w4 = data->pk_bpm[4];
+	a6 = data->pk_energy[5];
+	a4 = data->pk_energy[4];
+	q5 = data->pk_qual[5];
+
+	if (data->sample_count <= 640 || (w6 >= 60 && w6 < 100)) {
+		hr = (w6 == 0) ? 80 : w6;
+	} else {
+		if (a6 > 4000 && q5 > 5 && a6 > 2 * a4)
+			hr = w6;
+		else
+			hr = data->hr_s2;
+		if (q5 > 20 && a6 > 2 * a4)
+			hr = w6;
+	}
+	if (w6 - 2 * w4 >= -3 && w6 - 2 * w4 <= 3 && a6 < 2 * a4 && w4 <= 54)
+		hr = w4;
+
+	data->hr_s2 = data->hr_s1;
+	data->hr_s1 = hr & 0xff;
+
+	if (data->hr_smooth8 == 0)
+		data->hr_smooth8 = (data->hr_s1 << 3) & 0xffff;
+	else
+		data->hr_smooth8 = (3 * data->hr_smooth8 + (data->hr_s1 << 3)) >> 2;
+	data->hr_out = (data->hr_smooth8 >> 3) & 0xff;
+}
+
+/* 原厂 tyhx_hrs_alg 预处理：两次二阶差分 + 两级 IIR（0x85f6a88-0x85f7250 段）
+ *   d1 = ac[n] - ac[n-2]                              (ST[0xc]/[0x10])
+ *   y1 = d1 - ((-109*y1[n-1] + 51*y1[n-2]) >> 6)      (ST[0x14]/[0x18] -> ST[0x1c])
+ *   d2 = y1[n] - y1[n-2]                              (ST[0x20]/[0x24])
+ *   y2 = d2 - ((-83*y2[n-1] + 42*y2[n-2]) >> 6)       (ST[0x28]/[0x2c] -> ST[0x30])
+ * 差分器 (1-z^-2) 抑制 DC/低频漂移（没有它频谱主峰会被低频漂移锁死在 bin 1 ≈41bpm） */
 static int hx3918_iir_filter(struct hx3918_data *data, int ac)
 {
-    int y1 = ac - ((-109 * data->iir1_y1 + 51 * data->iir1_y2) >> 6);
-    int y2;
+    int d1, y1, d2, y2;
 
+    d1 = ac - data->ac_d2;
+    data->ac_d2 = data->ac_d1;
+    data->ac_d1 = ac;
+
+    y1 = d1 - ((-109 * data->iir1_y1 + 51 * data->iir1_y2) >> 6);
     data->iir1_y2 = data->iir1_y1;
     data->iir1_y1 = y1;
 
-    y2 = y1 - ((-83 * data->iir2_y1 + 42 * data->iir2_y2) >> 6);
+    d2 = y1 - data->y1_d2;
+    data->y1_d2 = data->y1_d1;
+    data->y1_d1 = y1;
+
+    y2 = d2 - ((-83 * data->iir2_y1 + 42 * data->iir2_y2) >> 6);
     data->iir2_y2 = data->iir2_y1;
     data->iir2_y1 = y2;
 
@@ -381,179 +639,42 @@ static int hx3918_ppg_push(struct hx3918_data *data, int v)
     /* 原厂 +0xfa8：信号强度原始值 = ac >> 3 */
     data->sig_strength = ac >> 3;
 
-    /* 10. 两级 IIR 带通（原厂系数）→ 512 点环形缓冲 */
-    data->ppg_buf[data->ppg_head] = (s16)hx3918_iir_filter(data, ac);
-    data->ppg_head = (data->ppg_head + 1) % ARRAY_SIZE(data->ppg_buf);
-    if (data->ppg_count < ARRAY_SIZE(data->ppg_buf))
-        data->ppg_count++;
+    /* 原厂 count==9：差分历史初始化为 hist[1]（少一拍的旧样本） */
+    if (data->sample_count == 9) {
+        data->ac_d1 = data->hist[1];
+        data->ac_d2 = data->hist[1];
+    }
+
+    /* 10. 差分 + 两级 IIR 带通（原厂系数）→ 110-bin 滑动 DFT 频谱 */
+    hx3918_dft_push(data, hx3918_iir_filter(data, ac));
 
     return 0;
 }
 
 static int hx3918_estimate_heartrate(struct hx3918_data *data)
 {
-    int i, n = min(data->ppg_count, HX3918_WIN);
-    int base = 0;
-    int pos_x4[64], np = 0;
-    int peak_amp[64];
-    int start = (data->ppg_head - n + ARRAY_SIZE(data->ppg_buf)) % ARRAY_SIZE(data->ppg_buf);
-    /* 原厂结果状态机（tyhx-algorithm.md §2.14）：
-     * 预热 400 样本（16 秒）；信号强度 0 或 超限不良倒计时中 → 无效 */
-    if (data->sample_count < HX3918_WARMUP_SAMPLES ||
-        data->sig_strength == 0 || data->bad_timer > 0) {
-        data->wear = 0;
-        data->hr_state = 0;
-        data->hr_hist_n = 0;
-        return 0;
-    }
-    data->wear = 1;
-
-    if (n < HX3918_WIN)
-        return 0;
-
-    for (i = 0; i < n; i++)
-        base += data->ppg_buf[(start + i) % ARRAY_SIZE(data->ppg_buf)];
-    base /= n;
-
-    /* 窗内平均绝对偏差作为噪声/幅度基准 */
-    {
-        int mad = 0;
-        for (i = 0; i < n; i++) {
-            int v = data->ppg_buf[(start + i) % ARRAY_SIZE(data->ppg_buf)] - base;
-            mad += v < 0 ? -v : v;
-        }
-        mad /= n;
-
-        /* 峰值检测 + 抛物线插值（原厂 6 点窗口拐点检测的等价实现），
-         * 峰值位置放大 4 倍存放，消除 25Hz 采样的整数量化误差；
-         * 只接受明显高于窗内平均幅度的峰，避免噪声误报 */
-        for (i = 1; i < n - 1 && np < ARRAY_SIZE(pos_x4); i++) {
-            int v0 = data->ppg_buf[(start + i - 1) % ARRAY_SIZE(data->ppg_buf)] - base;
-            int v1 = data->ppg_buf[(start + i) % ARRAY_SIZE(data->ppg_buf)] - base;
-            int v2 = data->ppg_buf[(start + i + 1) % ARRAY_SIZE(data->ppg_buf)] - base;
-            int denom, delta4;
-
-            /* 原厂 6 点窗口拐点检测的 ±3 容差条件 */
-            if (!(v1 > v0 && v1 >= v2 && v1 > mad / 2 &&
-                  (v1 - v0) >= 3 && (v1 - v2) >= 3))
-                continue;
-            denom = v0 - 2 * v1 + v2;
-            delta4 = denom ? (2 * (v0 - v2)) / denom : 0;
-            peak_amp[np] = v1;
-            pos_x4[np++] = i * 4 + delta4;
-        }
-    }
-
-    /* 峰高显著性：滤掉幅度不到峰值中位数一半的峰（重搏波/噪声峰），
-     * 否则每拍会被数成两次（bpm 翻倍） */
-    if (np >= 3) {
-        int amps[64], k, j, meda;
-        for (i = 0; i < np; i++)
-            amps[i] = peak_amp[i];
-        for (i = 1; i < np; i++) {
-            int key = amps[i];
-            j = i - 1;
-            while (j >= 0 && amps[j] > key) {
-                amps[j + 1] = amps[j];
-                j--;
-            }
-            amps[j + 1] = key;
-        }
-        meda = amps[np / 2];
-        k = 0;
-        for (i = 0; i < np; i++) {
-            if (peak_amp[i] * 2 >= meda) {
-                pos_x4[k] = pos_x4[i];
-                peak_amp[k] = peak_amp[i];
-                k++;
-            }
-        }
-        np = k;
-    }
-
-    if (np < 3) {
-        data->hr_state = 2;
-        return 0;
-    }
-
-    {
-        int gaps[64], sorted[64], ng = 0;
-        int med, sum = 0, cnt = 0;
-
-        for (i = 1; i < np; i++) {
-            int g = pos_x4[i] - pos_x4[i - 1];
-            if (g >= 24 && g <= 200)  /* 6~50 样本，30~250 bpm */
-                gaps[ng++] = g;
-        }
-        if (ng < 3) {
-            data->hr_state = 2;
-            return 0;
-        }
-
-        /* 取间隔中值，剔除偏离中值超过 25% 的间隔后再求平均 */
-        for (i = 0; i < ng; i++)
-            sorted[i] = gaps[i];
-        for (i = 1; i < ng; i++) {
-            int key = sorted[i], j = i - 1;
-            while (j >= 0 && sorted[j] > key) {
-                sorted[j + 1] = sorted[j];
-                j--;
-            }
-            sorted[j + 1] = key;
-        }
-        med = sorted[ng / 2];
-        for (i = 0; i < ng; i++) {
-            if (gaps[i] * 5 >= med * 4 && gaps[i] * 5 <= med * 6)
-                cnt++;
-        }
-        /* 间隔一致性：至少 3 个且过半的间隔落在中值 ±20% 内，否则视为噪声 */
-        if (cnt < 3 || cnt * 2 < ng) {
-            data->hr_state = 2;
-            return 0;
-        }
-
-        {
-            /* 直接用间隔中值换算 bpm，比平均值更抗异常值 */
-            int bpm = 25 * 60 * 4 / med;
-            int h[5], k, jj;
-
-            if (bpm < 45) bpm = 45;
-            if (bpm > 180) bpm = 180;
-
-            /* 5 点中值平滑输出 */
-            if (data->hr_hist_n < 5) {
-                data->hr_hist[data->hr_hist_n++] = bpm;
-            } else {
-                for (k = 1; k < 5; k++)
-                    data->hr_hist[k - 1] = data->hr_hist[k];
-                data->hr_hist[4] = bpm;
-            }
-            for (k = 0; k < data->hr_hist_n; k++)
-                h[k] = data->hr_hist[k];
-            for (k = 1; k < data->hr_hist_n; k++) {
-                int key = h[k];
-                jj = k - 1;
-                while (jj >= 0 && h[jj] > key) {
-                    h[jj + 1] = h[jj];
-                    jj--;
-                }
-                h[jj + 1] = key;
-            }
-            bpm = h[data->hr_hist_n / 2];
-
-            data->hr_state = 1;
-            return bpm;
-        }
-    }
+	/* 原厂 get_results：alg_ram[0xc74]==2（count==225 置位）后才返回心率；
+	 * 信号强度为 0 或超限不良倒计时中视为未佩戴 */
+	if (data->sample_count < HX3918_WARMUP_SAMPLES ||
+	    data->sig_strength == 0 || data->bad_timer > 0) {
+		data->wear = 0;
+		return 0;
+	}
+	data->wear = 1;
+	return data->hr_out;
 }
 
 static void hx3918_ppg_state_reset(struct hx3918_data *data)
 {
-    data->ppg_head = 0;
-    data->ppg_count = 0;
     data->sig_strength = 0;
     data->sample_count = 0;
-    data->hr_state = 0;
+    data->limit_cnt = 0;
+    data->bad_timer = 0;
+    data->last_ac = 0;
+    data->last_sample = 0;
+    data->hist[0] = data->hist[1] = data->hist[2] = data->hist[3] = 0;
+    memset(data->ac_hist, 0, sizeof(data->ac_hist));
+    hx3918_dft_reset(data);
     data->iir1_y1 = data->iir1_y2 = 0;
     data->iir2_y1 = data->iir2_y2 = 0;
     data->baseline = 0;
