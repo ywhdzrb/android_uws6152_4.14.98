@@ -191,6 +191,9 @@ static const u8 hx3918_init_seq[][2] = {
     {0xf0, 0x22}, {0xf1, 0x28}, {0xf2, 0x04}, {0xf3, 0x70},
     {0xf4, 0x32}, {0xf5, 0x89}, {0xf6, 0x2b}, {0xf7, 0x85},
     {0xf8, 0x27}, {0xf9, 0x00}, {0xfa, 0x88}, {0xfb, 0x40},
+    /* 原厂 hrs_ppg_init 在 0xFB 之后还会再写一次 0xF6=0x2B（LED 控制区），
+     * 之前提取序列时漏了这条，导致 PPG 采集中 LED 不亮 */
+    {0xf6, 0x2b},
     {0x3d, 0x83}, {0x3e, 0x20}, {0x3c, 0x1f}, {0x37, 0x00},
     {0x3b, 0x00}, {0x3b, 0x10}, {0x4d, 0x01}, {0x4d, 0x00},
 };
@@ -199,6 +202,10 @@ static int hx3918_hrs_init(struct hx3918_data *data)
 {
     int i;
 
+    /* 原厂 hx3918_ppg_on(): 写 0x01=0 并延时 5ms */
+    hx3918_i2c_write(data, 0x01, 0x00);
+    msleep(5);
+
     for (i = 0; i < ARRAY_SIZE(hx3918_init_seq); i++) {
         if (hx3918_i2c_write(data, hx3918_init_seq[i][0], hx3918_init_seq[i][1]))
             return -EIO;
@@ -206,6 +213,27 @@ static int hx3918_hrs_init(struct hx3918_data *data)
         if (hx3918_init_seq[i][0] == 0x4d)
             msleep(5);
     }
+    /* 原厂 hx3918_hrs_cal_init(): 校准寄存器初值 */
+    hx3918_i2c_write(data, 0x18, 0x40);
+    hx3918_i2c_write(data, 0x19, 0x01);
+    hx3918_i2c_write(data, 0x3d, 0x00);
+    hx3918_i2c_write(data, 0x36, 0x08);
+    hx3918_i2c_write(data, 0x4d, 0x01);
+    msleep(5);
+    hx3918_i2c_write(data, 0x4d, 0x00);
+    msleep(5);
+
+    /* 原厂 Init_hrs_PPG_Calibration_Routine() 初始 state + hx3918_hrs_updata_reg():
+     *   state[4]=0x40 -> 0x28 (绿光 LED 电流)
+     *   state[6]=0/state[7]=0 -> 0x2e/0x2f (红/红外 LED 电流)
+     *   state[8]=0x05 -> 0x1e/0x1f
+     * 之前这些寄存器停留在 init 序列里的 0（0x28=0 → LED 电流 0），所以 PPG 采集时灯不亮 */
+    hx3918_i2c_write(data, 0x28, 0x40);
+    hx3918_i2c_write(data, 0x2e, 0x00);
+    hx3918_i2c_write(data, 0x2f, 0x00);
+    hx3918_i2c_write(data, 0x1e, 0x05);
+    hx3918_i2c_write(data, 0x1f, 0x05);
+
     dev_info(&data->client->dev, "hrs init sequence done (%d regs)\n",
              (int)ARRAY_SIZE(hx3918_init_seq));
     return 0;
@@ -818,12 +846,16 @@ static ssize_t heartrate_store(struct device *dev, struct device_attribute *attr
     mutex_lock(&data->lock);
     data->heartrate_en = val != 0;
     if (data->heartrate_en) {
-        if (data->chip_mode != 0) {
-            hx3918_hrs_init(data);
-            hx3918_ppg_state_reset(data);
-            data->chip_mode = 0;
-        }
+        /* 原厂：写 heartrate=1 时初始化 HR 模式（含 LED 电流与校准初值） */
+        hx3918_hrs_init(data);
+        hx3918_ppg_state_reset(data);
+        data->chip_mode = 0;
         data->iir_ready = true;
+    } else if (!data->spo2_en && !data->blood_en) {
+        /* 原厂 hx3918_ppg_off(): 关闭 PPG/LED */
+        hx3918_i2c_write(data, 0x2b, 0x00);
+        hx3918_i2c_write(data, 0x16, 0x00);
+        hx3918_i2c_write(data, 0x01, 0x01);
     }
     mutex_unlock(&data->lock);
 
@@ -1089,13 +1121,9 @@ static int hx3918_probe(struct i2c_client *client,
 
     INIT_DELAYED_WORK(&data->work, hx3918_work_handler);
 
-    /* 原厂驱动常驻测量：HAL 只读 heartrate 节点和 input 事件，
-     * 不写任何开关，因此 probe 后直接初始化并启动采集 */
-    hx3918_hrs_init(data);
-    data->iir_ready = true;
-    data->chip_mode = 0;
-    data->heartrate_en = true;
-    schedule_delayed_work(&data->work, msecs_to_jiffies(HX3918_POLL_INTERVAL));
+    /* HAL 的 PPGSensor 在测量时写 heartrate=1/0（见 heartrate_store），
+     * probe 不初始化，避免开机后 LED 常亮 */
+    data->chip_mode = -1;
 
     i2c_set_clientdata(client, data);
     dev_info(&client->dev, "hx3918 heartrate sensor probed\n");
