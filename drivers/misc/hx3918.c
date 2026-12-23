@@ -66,7 +66,7 @@ struct hx3918_data {
     int spo2;
     int sbp, dbp;
     int mode;
-    int hr_hist[3];   /* 最近 3 次估计值，取中值输出 */
+    int hr_hist[5];   /* 最近 5 次估计值，取中值输出 */
     int hr_hist_n;
 
     /* PPG 样本环形缓冲：滑动窗口做峰值检测 */
@@ -77,9 +77,7 @@ struct hx3918_data {
     int last_interval_ms;
 
     /* 原厂算法状态（tyhx_hrs_alg 逆向）：
-     * 信号强度 IIR sig = (sig*3 + amp*8) >> 2，强度 = sig >> 3
      * 预热 400 样本（25Hz 约 16 秒）后才判定心率有效性 */
-    int sig_strength;
     unsigned int sample_count;
     int hr_state;   /* 0 未开始，1 结果有效，2 结果无效 */
 
@@ -91,6 +89,14 @@ struct hx3918_data {
     int iir2_y1, iir2_y2;
     int baseline;       /* 自适应基线 DC */
     bool baseline_init;
+    /* 原厂 tyhx_hrs_alg 每样本前置处理状态（tyhx-algorithm.md §2） */
+    int hist[4];        /* 原始样本历史 hist[0..3]，去毛刺用 */
+    int last_ac;        /* 上一次 AC 值，基线突变校正 */
+    int last_sample;    /* 上一个样本，超限检测 */
+    int limit_cnt;      /* 超限计数（上限 10） */
+    int bad_timer;      /* 信号不良倒计时（超限触发置 50） */
+    int ac_hist[15];    /* AC 历史（每 3 样本移位，count>25） */
+    int sig_strength;   /* 原厂 +0xfa8 = ac >> 3 */
     bool iir_ready;      /* 心率测量已初始化 */
     bool first_read;     /* FIFO 首个样本需丢弃（原厂 +0xba1 标志） */
 
@@ -213,15 +219,8 @@ static int hx3918_hrs_init(struct hx3918_data *data)
         if (hx3918_init_seq[i][0] == 0x4d)
             msleep(5);
     }
-    /* 原厂 hx3918_hrs_cal_init(): 校准寄存器初值 */
-    hx3918_i2c_write(data, 0x18, 0x40);
-    hx3918_i2c_write(data, 0x19, 0x01);
-    hx3918_i2c_write(data, 0x3d, 0x00);
-    hx3918_i2c_write(data, 0x36, 0x08);
-    hx3918_i2c_write(data, 0x4d, 0x01);
-    msleep(5);
-    hx3918_i2c_write(data, 0x4d, 0x00);
-    msleep(5);
+    /* 注：原厂 hx3918_hrs_cal_init()（0x18=0x40/0x19=0x01/0x3d=0/0x36=0x08/0x4d 脉冲）
+     * 只在校准阶段临时使用；常驻写会让 LED 常亮，故测量态不写这组寄存器 */
 
     /* 原厂 Init_hrs_PPG_Calibration_Routine() 初始 state + hx3918_hrs_updata_reg():
      *   state[4]=0x40 -> 0x28 (绿光 LED 电流)
@@ -309,7 +308,7 @@ static int hx3918_fifo_read(struct hx3918_data *data, int *samples, int max)
  * - 峰值间隔 300ms~2000ms 视为有效心跳，取最近 4 个间隔中值
  * 原厂 tyhx 算法库（27KB 单函数）未逐指令移植，这里是行为级替代。
  */
-#define HX3918_WIN 256
+#define HX3918_WIN 512
 #define HX3918_WARMUP_SAMPLES 400  /* 原厂状态机：count >= 400 才判定 */
 
 /* 两级级联 IIR 带通，系数取自原厂 tyhx_hrs_alg（0x85f70d8 与 0x85f71d0 段） */
@@ -330,26 +329,63 @@ static int hx3918_iir_filter(struct hx3918_data *data, int ac)
 
 static int hx3918_ppg_push(struct hx3918_data *data, int v)
 {
-    int base, amp, ac;
+    int ac, h;
 
-    /* 原厂 0x85f6a2c 段：先减自适应基线得到 AC，再进 IIR */
+    data->sample_count++;
+
+    /* 2. 样本历史移位 */
+    data->hist[3] = data->hist[2];
+    data->hist[2] = data->hist[1];
+    data->hist[1] = data->hist[0];
+    data->hist[0] = v;
+
+    /* 3. 去毛刺（count > 8）：突变 > 20000 沿用上一有效值 */
+    if (data->sample_count > 8) {
+        if (abs(data->hist[1] - data->hist[2]) > 20000 ||
+            abs(data->hist[1] - v) > 20000)
+            v = data->hist[1];
+    }
+
+    /* 4. 自适应基线（count > 9）：AC 突变 > 20000 时用 last_ac 校正基线 */
     if (!data->baseline_init) {
         data->baseline = v;
         data->baseline_init = true;
     }
-    data->baseline = (data->baseline * 31 + v) >> 5;
     ac = v - data->baseline;
+    if (abs(ac - data->last_ac) > 20000)
+        data->baseline = v - data->last_ac;
+    ac = v - data->baseline;
+    data->last_ac = ac;
 
+    /* 5. 超限检测：|sample-last| > 50000 计数++（上限 10），
+     *    否则递减；计数 > 4 且 count > 320 置不良倒计时 50 */
+    if (abs(v - data->last_sample) > 50000) {
+        if (data->limit_cnt < 10)
+            data->limit_cnt++;
+    } else if (data->limit_cnt > 0) {
+        data->limit_cnt--;
+    }
+    if (data->limit_cnt > 4 && data->sample_count > 320)
+        data->bad_timer = 50;
+    if (data->bad_timer > 0)
+        data->bad_timer--;
+    data->last_sample = v;
+
+    /* 7. AC 历史（count > 25 且 count % 3 == 0，15 元素移位） */
+    if (data->sample_count > 25 && (data->sample_count % 3) == 0) {
+        for (h = 0; h < 14; h++)
+            data->ac_hist[h] = data->ac_hist[h + 1];
+        data->ac_hist[14] = ac;
+    }
+
+    /* 原厂 +0xfa8：信号强度原始值 = ac >> 3 */
+    data->sig_strength = ac >> 3;
+
+    /* 10. 两级 IIR 带通（原厂系数）→ 512 点环形缓冲 */
     data->ppg_buf[data->ppg_head] = (s16)hx3918_iir_filter(data, ac);
     data->ppg_head = (data->ppg_head + 1) % ARRAY_SIZE(data->ppg_buf);
     if (data->ppg_count < ARRAY_SIZE(data->ppg_buf))
         data->ppg_count++;
-    data->sample_count++;
-
-    /* 信号强度：滑动均值作基线，瞬时偏差作幅度（对齐原厂 IIR 公式） */
-    base = data->sig_strength >> 3;
-    amp = abs(ac - base);
-    data->sig_strength = (data->sig_strength * 3 + amp * 8) >> 2;
 
     return 0;
 }
@@ -359,11 +395,12 @@ static int hx3918_estimate_heartrate(struct hx3918_data *data)
     int i, n = min(data->ppg_count, HX3918_WIN);
     int base = 0;
     int pos_x4[64], np = 0;
+    int peak_amp[64];
     int start = (data->ppg_head - n + ARRAY_SIZE(data->ppg_buf)) % ARRAY_SIZE(data->ppg_buf);
-    int strength = data->sig_strength >> 3;
-
-    /* 预热与佩戴：信号强度太低视为未佩戴（原厂状态机 +0xf68） */
-    if (data->sample_count < HX3918_WARMUP_SAMPLES || strength < 3) {
+    /* 原厂结果状态机（tyhx-algorithm.md §2.14）：
+     * 预热 400 样本（16 秒）；信号强度 0 或 超限不良倒计时中 → 无效 */
+    if (data->sample_count < HX3918_WARMUP_SAMPLES ||
+        data->sig_strength == 0 || data->bad_timer > 0) {
         data->wear = 0;
         data->hr_state = 0;
         data->hr_hist_n = 0;
@@ -396,12 +433,42 @@ static int hx3918_estimate_heartrate(struct hx3918_data *data)
             int v2 = data->ppg_buf[(start + i + 1) % ARRAY_SIZE(data->ppg_buf)] - base;
             int denom, delta4;
 
-            if (!(v1 > v0 && v1 >= v2 && v1 > mad / 2))
+            /* 原厂 6 点窗口拐点检测的 ±3 容差条件 */
+            if (!(v1 > v0 && v1 >= v2 && v1 > mad / 2 &&
+                  (v1 - v0) >= 3 && (v1 - v2) >= 3))
                 continue;
             denom = v0 - 2 * v1 + v2;
             delta4 = denom ? (2 * (v0 - v2)) / denom : 0;
+            peak_amp[np] = v1;
             pos_x4[np++] = i * 4 + delta4;
         }
+    }
+
+    /* 峰高显著性：滤掉幅度不到峰值中位数一半的峰（重搏波/噪声峰），
+     * 否则每拍会被数成两次（bpm 翻倍） */
+    if (np >= 3) {
+        int amps[64], k, j, meda;
+        for (i = 0; i < np; i++)
+            amps[i] = peak_amp[i];
+        for (i = 1; i < np; i++) {
+            int key = amps[i];
+            j = i - 1;
+            while (j >= 0 && amps[j] > key) {
+                amps[j + 1] = amps[j];
+                j--;
+            }
+            amps[j + 1] = key;
+        }
+        meda = amps[np / 2];
+        k = 0;
+        for (i = 0; i < np; i++) {
+            if (peak_amp[i] * 2 >= meda) {
+                pos_x4[k] = pos_x4[i];
+                peak_amp[k] = peak_amp[i];
+                k++;
+            }
+        }
+        np = k;
     }
 
     if (np < 3) {
@@ -436,31 +503,30 @@ static int hx3918_estimate_heartrate(struct hx3918_data *data)
         }
         med = sorted[ng / 2];
         for (i = 0; i < ng; i++) {
-            if (gaps[i] * 4 >= med * 3 && gaps[i] * 4 <= med * 5) {
-                sum += gaps[i];
+            if (gaps[i] * 5 >= med * 4 && gaps[i] * 5 <= med * 6)
                 cnt++;
-            }
         }
-        if (cnt < 2) {
+        /* 间隔一致性：至少 3 个且过半的间隔落在中值 ±20% 内，否则视为噪声 */
+        if (cnt < 3 || cnt * 2 < ng) {
             data->hr_state = 2;
             return 0;
         }
 
         {
-            int avg4 = sum / cnt;
-            int bpm = 25 * 60 * 4 / avg4;
-            int h[3], k, jj;
+            /* 直接用间隔中值换算 bpm，比平均值更抗异常值 */
+            int bpm = 25 * 60 * 4 / med;
+            int h[5], k, jj;
 
             if (bpm < 45) bpm = 45;
             if (bpm > 180) bpm = 180;
 
-            /* 3 点中值平滑输出，避免逐次跳变 */
-            if (data->hr_hist_n < 3) {
+            /* 5 点中值平滑输出 */
+            if (data->hr_hist_n < 5) {
                 data->hr_hist[data->hr_hist_n++] = bpm;
             } else {
-                data->hr_hist[0] = data->hr_hist[1];
-                data->hr_hist[1] = data->hr_hist[2];
-                data->hr_hist[2] = bpm;
+                for (k = 1; k < 5; k++)
+                    data->hr_hist[k - 1] = data->hr_hist[k];
+                data->hr_hist[4] = bpm;
             }
             for (k = 0; k < data->hr_hist_n; k++)
                 h[k] = data->hr_hist[k];
