@@ -81,3 +81,8 @@ OBJCOPYFLAGS_lkdtm_rodata_objcopy.o := \
 targets += lkdtm_rodata.o lkdtm_rodata_objcopy.o
 $(obj)/lkdtm_rodata_objcopy.o: $(obj)/lkdtm_rodata.o FORCE
 	$(call if_changed,objcopy)
+obj-y += psdump.o
+obj-$(CONFIG_MADEV_SPI) += madev.o
+obj-$(CONFIG_HX3918) += hx3918.o
+obj-$(CONFIG_MAP_USER) += map_user.o
+

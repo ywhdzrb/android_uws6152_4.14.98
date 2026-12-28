@@ -544,4 +544,26 @@ source "drivers/misc/sprd_jpg/Kconfig"
 source "drivers/misc/sprdwcn/Kconfig"
 source "drivers/misc/sprd_audio/Kconfig"
 source "drivers/misc/sprd_apdu/Kconfig"
+
+
+config MADEV_SPI
+	tristate "MicroArray fingerprint SPI bridge (madev0)"
+	depends on SPI
+	help
+	  SPI character device bridge for MicroArray fingerprint sensors.
+	  Exposes /dev/madev0 for the vendor fingerprint HAL.
+
+config HX3918
+	tristate "TYHX HX3918 heartrate/spo2 sensor"
+	depends on I2C
+	help
+	  Heartrate and SpO2 sensor driver for TYHX HX3918.
+	  Used on the W527 watch.
+
+config MAP_USER
+	tristate "map_user physical memory mapping channel"
+	help
+	  /dev/map_user misc device used by vendor services to map
+	  physical memory ranges into userspace.
+
 endmenu
