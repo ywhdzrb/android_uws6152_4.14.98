@@ -690,10 +690,6 @@ struct task_struct {
 #endif
 	struct sched_dl_entity		dl;
 
-#ifdef CONFIG_PREEMPT_NOTIFIERS
-	/* List of struct preempt_notifier: */
-	struct hlist_head		preempt_notifiers;
-#endif
 
 #ifdef CONFIG_BLK_DEV_IO_TRACE
 	unsigned int			btrace_seq;
@@ -1240,6 +1236,10 @@ struct task_struct {
 	 *
 	 * Do not put anything below here!
 	 */
+#ifdef CONFIG_PREEMPT_NOTIFIERS
+	/* Kept last to preserve the pre-KVM layout for vendor modules */
+	struct hlist_head		preempt_notifiers;
+#endif
 };
 
 static inline struct pid *task_pid(struct task_struct *task)
