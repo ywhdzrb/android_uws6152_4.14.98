@@ -19,8 +19,8 @@
 #include "sprd_drm.h"
 #include "sprd_gem.h"
 
-static struct sprd_gem_obj *sprd_gem_obj_create(struct drm_device *drm,
-						unsigned long size)
+struct sprd_gem_obj *sprd_gem_obj_create(struct drm_device *drm,
+					 unsigned long size)
 {
 	struct sprd_gem_obj *sprd_gem;
 	int ret;
@@ -47,6 +47,8 @@ error:
 	kfree(sprd_gem);
 	return ERR_PTR(ret);
 }
+
+EXPORT_SYMBOL(sprd_gem_obj_create);
 
 void sprd_gem_free_object(struct drm_gem_object *obj)
 {

@@ -736,11 +736,10 @@ static int sprd_backlight_set_brightness(struct backlight_device *bdev)
 		return 0;
 
 	mutex_lock(&panel_lock);
-	if (!panel->is_enabled) {
-		mutex_unlock(&panel_lock);
-		DRM_WARN("panel has been powered off\n");
-		return -ENXIO;
-	}
+	/* 开机时面板由 bootloader 点亮，内核 DRM 未走 enable 流程，
+	 * is_enabled 为 false 但屏幕实际亮着，不能因此拒绝亮度命令 */
+	if (!panel->is_enabled)
+		DRM_INFO("[BACKLIGHT] panel flag off, send anyway\n");
 
 	brightness = bdev->props.brightness;
 

@@ -27,6 +27,8 @@ struct sprd_gem_obj {
 
 #define to_sprd_gem_obj(x)	container_of(x, struct sprd_gem_obj, base)
 
+struct sprd_gem_obj *sprd_gem_obj_create(struct drm_device *drm,
+					 unsigned long size);
 void sprd_gem_free_object(struct drm_gem_object *gem);
 int sprd_gem_cma_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 			    struct drm_mode_create_dumb *args);
