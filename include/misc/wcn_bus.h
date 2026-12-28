@@ -182,10 +182,16 @@ union wcn_chn_config {
 #endif
 
 struct mchn_ops_t {
+	/*
+	 * 与展讯原厂 vendor 模块（sprdwl_ng.ko / sprdbt_tty.ko 等）的 ABI
+	 * 对齐：原厂结构里 channel 在前、hif_type 在后。字段顺序反了会让
+	 * vendor 模块注册的通道号被读成 hif_type（如 17/22），实际通道被
+	 * 读成 0，导致与内建 mdbg 通道（channel 0）冲突、WiFi 驱动 probe
+	 * 失败。指定初始化器按字段名赋值，交换顺序不影响内核内建驱动。
+	 */
+	int channel;
 	/* hardware interface type */
 	enum wcn_hard_intf_type hif_type;
-	/* channel index for wf/bt/fm */
-	int channel;
 	/* channel config paras */
 #ifdef CONFIG_WCN_SIPC
 	union wcn_chn_config chn_config;
@@ -239,7 +245,13 @@ struct sprdwcn_bus_ops {
 	int (*chn_deinit)(struct mchn_ops_t *ops);
 
 	enum wcn_hard_intf_type (*get_hwintf_type)(void);
-	int (*get_bus_status)(void);
+	/*
+	 * 原厂 vendor 模块按 ABI 读取此结构：list_alloc 在偏移 40、
+	 * push_list 在偏移 56。zdc 树在此处多了一个 get_bus_status，
+	 * 导致 list_alloc 之后的所有函数指针整体偏移 8 字节，vendor 模块
+	 * 调用 list_alloc 时实际调到了 get_bus_status，WiFi 命令发送失败。
+	 * get_bus_status 移到结构末尾，保持内建代码可用。
+	 */
 
 	/*
 	 * For sdio:
@@ -307,6 +319,8 @@ struct sprdwcn_bus_ops {
 	/* for wcn chip boot and download firmware */
 	int (*start_wcn)(enum wcn_sub_sys subsys);
 	int (*stop_wcn)(enum wcn_sub_sys subsys);
+	/* 为兼容内建代码保留，原厂 ABI 中不存在此字段 */
+	int (*get_bus_status)(void);
 };
 
 extern struct atomic_notifier_head wcn_reset_notifier_list;
