@@ -426,6 +426,7 @@ void ext4_unregister_sysfs(struct super_block *sb)
 		for (p = proc_files; p->name; p++)
 			remove_proc_entry(p->name, sbi->s_proc);
 		remove_proc_entry(sb->s_id, ext4_proc_root);
+		sbi->s_proc = NULL;
 	}
 	kobject_del(&sbi->s_kobj);
 }
