@@ -1470,6 +1470,12 @@ static const match_table_t tokens = {
 	{Opt_test_dummy_encryption, "test_dummy_encryption"},
 	{Opt_nombcache, "nombcache"},
 	{Opt_nombcache, "no_mbcache"},	/* for backward compatibility */
+	/*
+	 * 展讯 fstab 以 inlinecrypt 挂载 userdata，本源码树没有该私有补丁。
+	 * 映射到 Opt_removed 只告警不报错，走标准 fscrypt 软件加解密，
+	 * 避免挂载失败导致 vold 把 /data 当成损坏数据格式化。
+	 */
+	{Opt_removed, "inlinecrypt"},
 	{Opt_removed, "check=none"},	/* mount option from ext2/3 */
 	{Opt_removed, "nocheck"},	/* mount option from ext2/3 */
 	{Opt_removed, "reservation"},	/* mount option from ext2/3 */

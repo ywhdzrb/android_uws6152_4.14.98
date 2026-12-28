@@ -104,6 +104,7 @@ enum {
 	Opt_flush_merge,
 	Opt_noflush_merge,
 	Opt_nobarrier,
+	Opt_inlinecrypt,
 	Opt_fastboot,
 	Opt_extent_cache,
 	Opt_noextent_cache,
@@ -163,6 +164,11 @@ static match_table_t f2fs_tokens = {
 	{Opt_flush_merge, "flush_merge"},
 	{Opt_noflush_merge, "noflush_merge"},
 	{Opt_nobarrier, "nobarrier"},
+	/*
+	 * 展讯 fstab 的 userdata 挂载带 inlinecrypt，本源码树无该私有补丁；
+	 * 接受并忽略，走标准 fscrypt 软件路径。
+	 */
+	{Opt_inlinecrypt, "inlinecrypt"},
 	{Opt_fastboot, "fastboot"},
 	{Opt_extent_cache, "extent_cache"},
 	{Opt_noextent_cache, "noextent_cache"},
@@ -514,6 +520,9 @@ static int parse_options(struct super_block *sb, char *options)
 			break;
 		case Opt_nobarrier:
 			set_opt(sbi, NOBARRIER);
+			break;
+		case Opt_inlinecrypt:
+			/* 无 inline crypt 补丁，忽略该选项，走软件 fscrypt */
 			break;
 		case Opt_fastboot:
 			set_opt(sbi, FASTBOOT);
