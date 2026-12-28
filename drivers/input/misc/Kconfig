@@ -891,4 +891,22 @@ config INPUT_SC27XX_VIBRA
 	  To compile this driver as a module, choose M here. The module will
 	  be called sc27xx_vibra.
 
+
+
+config SENSORS_AS1509
+	tristate "AS1509 3D magnetic switch support (rotating camera position)"
+	depends on I2C
+	help
+	  Say Y here if you want to support the AS1509 3D magnetic switch
+	  used to detect the position of a rotating camera on smartwatches.
+	  The driver exposes /dev/och1970 and reports camera position
+	  changes as input key events.
+
+
+config DW_HYN_TP
+	tristate "DW touch customized sysfs nodes"
+	help
+	  Creates /sys/devices/virtual/dw-tp/device/ nodes used by the
+	  W527 settings app (hyn_gesture_mode, hyn_gesture_2click, tpname).
+
 endif
