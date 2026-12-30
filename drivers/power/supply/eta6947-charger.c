@@ -565,8 +565,14 @@ static int eta6947_charger_set_limit2_current(struct eta6947_charger_info *info,
 
 	reg_val = i - 1;
 
-	return eta6947_update_bits(info, ETA6947_REG_7, ETA6947_REG_IIN_LIMIT_2_MASK,
-				    reg_val << ETA6947_REG_IIN_LIMIT_2_SHIFT);
+	/*
+	 * 每次写 IIN_LIMIT_2 档位时一并置 EN_ILIM_2=1。芯片复位会清掉 REG7 bit3，
+	 * 该位为 0 时输入限流回退到 REG1 的 IIN_LIMIT_1（默认第 0 档 100mA）。
+	 */
+	return eta6947_update_bits(info, ETA6947_REG_7,
+				    ETA6947_REG_EN_ILIM_2_MASK | ETA6947_REG_IIN_LIMIT_2_MASK,
+				    (ETA6947_IIN_LIM_SEL << ETA6947_REG_EN_ILIM_2_SHIFT) |
+				    (reg_val << ETA6947_REG_IIN_LIMIT_2_SHIFT));
 }
 
 static int eta6947_charger_set_limit_current(struct eta6947_charger_info *info, u32 limit_cur)
@@ -662,8 +668,19 @@ static int eta6947_charger_feed_watchdog(struct eta6947_charger_info *info,
 
 	ret = eta6947_update_bits(info, ETA6947_REG_0, ETA6947_REG_TMR_RST_OTG_STAT_MASK,
 				  ETA6947_REG_TMR_RST_OTG_STAT_MASK);
-	if (ret)
+	if (ret) {
 		dev_err(info->dev, "eta6947 feed watchdog failed ret = %d\n", ret);
+		return ret;
+	}
+
+	/* 芯片复位会清掉 REG7 bit3(EN_ILIM_2)，喂狗时顺带恢复，避免输入限流回退 100mA */
+	if (ETA6947_IIN_LIM_SEL) {
+		ret = eta6947_update_bits(info, ETA6947_REG_7,
+					  ETA6947_REG_EN_ILIM_2_MASK,
+					  ETA6947_IIN_LIM_SEL << ETA6947_REG_EN_ILIM_2_SHIFT);
+		if (ret)
+			dev_err(info->dev, "eta6947 restore EN_ILIM_2 failed ret = %d\n", ret);
+	}
 
 	return ret;
 }
